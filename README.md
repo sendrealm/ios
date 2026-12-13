@@ -6,7 +6,22 @@ Full installation, setup, and API documentation is maintained at:
 
 https://docs.sendrealm.com
 
-CocoaPods package: `SendrealmIOS`
+## Install 0.2.0
+
+With Swift Package Manager, add `https://github.com/sendrealm/ios.git` as
+a package dependency in Xcode. Select version `0.2.0` and add the
+`SendrealmIOS` product to your app target.
+
+With CocoaPods, pin the same Git tag in your app's Podfile.
+[CocoaPods Trunk is read-only](https://blog.cocoapods.org/CocoaPods-Specs-Repo/),
+so the public specs index only has earlier SendrealmIOS versions.
+
+```ruby
+pod 'SendrealmIOS', :git => 'https://github.com/sendrealm/ios.git', :tag => '0.2.0'
+```
+
+Run `pod install` and open the updated workspace. Use one installation method
+per target.
 
 ## Data-only pushes
 
