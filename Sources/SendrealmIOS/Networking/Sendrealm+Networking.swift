@@ -4,6 +4,7 @@ import UIKit
 extension Sendrealm {
     func registerAPNSToken(_ token: String?, completion: ((Bool) -> Void)?) {
         guard
+            !explicitlyOptedOut,
             let appId,
             let deviceId,
             let token,
@@ -22,12 +23,16 @@ extension Sendrealm {
             "apns_device_token": token,
             "apns_environment": apnsEnvironment,
             "permission_status": lastPermissionStatus,
-            "subscribed": subscribed,
+            "subscribed": true,
             "user_external_id": externalUserId as Any?,
             "user_email": userEmail as Any?
         ])
 
         postJSON(path: "/v1/register", payload: payload) { [weak self] json, success in
+            guard self?.explicitlyOptedOut == false else {
+                completion?(false)
+                return
+            }
             if success {
                 self?.subscribed = true
                 self?.lastRegistrationFingerprint = self?.registrationFingerprint()

@@ -1,6 +1,30 @@
 import Foundation
 
 extension Sendrealm {
+    private func isCurrentSubscriptionOperation(_ operation: [String: Any]) -> Bool {
+        switch operation["name"] as? String {
+        case "register", "opt_in":
+            guard !explicitlyOptedOut else { return false }
+            let payload = operation["payload"] as? [String: Any]
+            if let apnsToken, let token = payload?["registration_id"] as? String {
+                return token == apnsToken
+            }
+            return true
+        case "opt_out":
+            return explicitlyOptedOut
+        default:
+            return true
+        }
+    }
+
+    func discardStaleSubscriptionOperations() {
+        let operations = queuedOperations()
+        let current = operations.filter(isCurrentSubscriptionOperation)
+        if operations.count != current.count {
+            saveQueuedOperations(current)
+        }
+    }
+
     func enqueueOperation(name: String, path: String, payload: [String: Any?]) {
         guard !name.isEmpty, !path.isEmpty else {
             return
@@ -12,14 +36,16 @@ extension Sendrealm {
             nextPayload["idempotency_key"] = idempotencyKey(prefix: name)
         }
 
-        operations.append([
+        let operation: [String: Any] = [
             "name": name,
             "path": path,
             "payload": sanitizeJSON(nextPayload),
             "queuedAt": Date().timeIntervalSince1970,
             "retryCount": 0,
             "nextAttemptAt": Date().timeIntervalSince1970
-        ])
+        ]
+        guard isCurrentSubscriptionOperation(operation) else { return }
+        operations.append(operation)
         saveQueuedOperations(Array(operations.suffix(queueLimit)))
     }
 
@@ -96,6 +122,7 @@ extension Sendrealm {
     }
 
     func flushQueuedOperations() {
+        discardStaleSubscriptionOperations()
         let now = Date().timeIntervalSince1970
         let operations = queuedOperations()
         guard !operations.isEmpty else {
@@ -137,7 +164,15 @@ extension Sendrealm {
         }
 
         group.notify(queue: .main) { [weak self] in
-            self?.saveQueuedOperations(Array(remaining.suffix(self?.queueLimit ?? 1000)))
+            guard let self else { return }
+            // A token rotation or opt-out may have changed the queue during these requests.
+            func key(_ operation: [String: Any]) -> String? {
+                (operation["payload"] as? [String: Any])?["idempotency_key"] as? String
+            }
+            let attempted = Set(operations.compactMap(key))
+            let added = self.queuedOperations().filter { !attempted.contains(key($0) ?? "") }
+            let current = (remaining + added).filter(self.isCurrentSubscriptionOperation)
+            self.saveQueuedOperations(Array(current.suffix(self.queueLimit)))
         }
     }
 

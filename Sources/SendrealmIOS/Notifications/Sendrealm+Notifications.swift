@@ -24,6 +24,11 @@ extension Sendrealm {
             from: userInfo,
             isForeground: isForeground
         )
+        if event["isSilent"] as? Bool == true {
+            handleSilentNotification(event, completion: nil)
+            completionHandler([])
+            return
+        }
         lastNotificationPayload = event
         persistState()
         let notificationId = normalizedString(event["notificationId"])
@@ -94,6 +99,10 @@ extension Sendrealm {
             isForeground: isForeground,
             actionIdentifier: actionIdentifier
         )
+        guard event["isSilent"] as? Bool != true else {
+            completionHandler()
+            return
+        }
         let notificationId = normalizedString(event["notificationId"])
         let launchUrl = normalizedString(event["launchUrl"])
         let actionIdentifier = normalizedString(event["actionIdentifier"])
@@ -158,6 +167,11 @@ extension Sendrealm {
 
     func handleAPNSToken(_ token: String) {
         apnsToken = token
+        discardStaleSubscriptionOperations()
+        guard !explicitlyOptedOut else {
+            persistState()
+            return
+        }
         subscribed = true
         persistState()
         emitEvent(Sendrealm.eventSubscriptionChanged, body: [
@@ -167,25 +181,29 @@ extension Sendrealm {
         registerAPNSToken(token, completion: nil)
     }
 
-    func handleNotificationUserInfo(_ userInfo: NSDictionary, opened: Bool) {
+    func handleNotificationUserInfo(
+        _ userInfo: NSDictionary,
+        opened: Bool,
+        fetchCompletionHandler: ((UIBackgroundFetchResult) -> Void)? = nil
+    ) {
         let event = notificationMap(
             from: userInfo,
             isForeground: UIApplication.shared.applicationState == .active
         )
+        if event["isSilent"] as? Bool == true {
+            guard !opened else {
+                fetchCompletionHandler?(.noData)
+                return
+            }
+            handleSilentNotification(event, completion: fetchCompletionHandler)
+            return
+        }
         lastNotificationPayload = event
         persistState()
         let notificationId = normalizedString(event["notificationId"])
 
         if let notificationId {
             trackDeviceEvent(opened ? "open" : "delivery", notificationId: notificationId, enqueueOnFailure: true, completion: nil)
-        }
-
-        if isSilentPush(userInfo) && !opened {
-            emitEvent(Sendrealm.eventSilentNotification, body: event)
-            trackDeviceEvent("background_notification_received", properties: [
-                "silent": true
-            ], enqueueOnFailure: true, completion: nil)
-            return
         }
 
         if opened {
@@ -196,6 +214,34 @@ extension Sendrealm {
         } else {
             emitEvent(Sendrealm.eventForegroundNotification, body: event)
         }
+        fetchCompletionHandler?(.newData)
+    }
+
+    private func handleSilentNotification(
+        _ event: NSDictionary,
+        completion: ((UIBackgroundFetchResult) -> Void)?
+    ) {
+        guard !explicitlyOptedOut else {
+            completion?(.noData)
+            return
+        }
+        if let id = normalizedString(event["notificationId"]) {
+            guard silentNotifications.claim(id) else {
+                completion?(.noData)
+                return
+            }
+            trackDeviceEvent("delivery", notificationId: id, enqueueOnFailure: true, completion: nil)
+        }
+        lastNotificationPayload = event
+        persistState()
+        if event["isForeground"] as? Bool != true || event["dataOnly"] as? Bool != true {
+            trackDeviceEvent("background_notification_received", properties: [
+                "silent": true
+            ], enqueueOnFailure: true, completion: nil)
+        }
+        silentNotifications.dispatch(event, emitDelegateEvent: {
+            emitEvent(Sendrealm.eventSilentNotification, body: event)
+        }, completion: completion)
     }
 
     func notificationMap(
@@ -205,6 +251,7 @@ extension Sendrealm {
     ) -> NSDictionary {
         let payload = normalizedPayload(from: userInfo)
         let metadata = payload["metadata"] as? [String: Any] ?? [:]
+        let dataOnly = metadata["data_only"] as? Bool == true
         let resolvedAction = notificationAction(
             from: payload,
             actionIdentifier: actionIdentifier
@@ -250,7 +297,8 @@ extension Sendrealm {
             "payload": sanitizeJSON(payload),
             "rawUserInfo": sanitizeJSON(userInfo as? [String: Any] ?? [:]),
             "isForeground": isForeground,
-            "isSilent": isSilentPush(userInfo),
+            "dataOnly": dataOnly,
+            "isSilent": dataOnly || isSilentPush(userInfo),
             "preventedDefault": suppressForegroundNotifications
         ]
     }
@@ -316,6 +364,15 @@ extension Sendrealm {
             payload = userInfo as? [String: Any] ?? [:]
         }
 
+        var metadata = payload["metadata"] as? [String: Any] ?? [:]
+        if let value = metadata["notification_id"], metadata["notificationId"] == nil {
+            metadata["notificationId"] = value
+        }
+        if metadata["data_only"] as? Bool == true {
+            metadata["dataOnly"] = true
+            return ["metadata": metadata, "data": payload["data"] as? [String: Any] ?? [:]]
+        }
+
         let aps = userInfo["aps"] as? [String: Any] ?? [:]
         let alert = aps["alert"]
         let alertDictionary = alert as? [String: Any]
@@ -344,10 +401,6 @@ extension Sendrealm {
         notification["ios"] = ios
         payload["notification"] = notification
 
-        var metadata = payload["metadata"] as? [String: Any] ?? [:]
-        if let value = metadata["notification_id"], metadata["notificationId"] == nil {
-            metadata["notificationId"] = value
-        }
         if let value = metadata["ios_launch_url"], metadata["iosLaunchUrl"] == nil {
             metadata["iosLaunchUrl"] = value
         }

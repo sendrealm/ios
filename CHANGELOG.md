@@ -1,5 +1,16 @@
 # Sendrealm iOS SDK Changelog
 
+## 0.2.0 - 2026-12-13
+
+### Added
+- Register for APNs without requesting alert permission using `registerForDataOnlyPush`.
+- Receive silent pushes with `addSilentNotificationListener` and remove the subscription with `remove()`.
+- Forward the background fetch completion handler to support asynchronous work in a runtime bridge.
+
+### Fixed
+- Suppress presentation and engagement events for data-only pushes and count a forwarded receipt once.
+- Keep explicit opt-outs in effect across restarts, token rotation and queued registration retries.
+
 ## 0.1.2 - 2026-07-02
 
 ### Changed

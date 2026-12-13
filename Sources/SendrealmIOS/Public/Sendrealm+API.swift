@@ -67,6 +67,7 @@ public extension Sendrealm {
         userEmail = normalizedString(options["userEmail"])?.lowercased()
         apnsEnvironment = normalizeApnsEnvironment(normalizedString(options["apnsEnvironment"]))
         environment = normalizePushEnvironment(normalizedString(options["environment"]))
+        registerForDataOnlyPush = boolValue(options["registerForDataOnlyPush"]) ?? false
         suppressForegroundNotifications = boolValue(options["suppressForegroundNotifications"]) ?? false
         applyForegroundPresentation(options["foregroundPresentation"] as? NSDictionary)
         initialized = true
@@ -105,7 +106,9 @@ public extension Sendrealm {
                 self.flushPendingLiveActivityTokenRegistrations()
             }
 
-            if let token = self.apnsToken {
+            if self.explicitlyOptedOut {
+                self.flushQueuedOperations()
+            } else if let token = self.apnsToken {
                 self.registerAPNSToken(token, completion: nil)
             }
 
@@ -119,7 +122,10 @@ public extension Sendrealm {
                 ], nil)
             }
 
-            if self.boolValue(options["autoRequestPermission"]) == true {
+            if self.registerForDataOnlyPush {
+                self.requestAPNSToken()
+                self.hasNotificationPermission(finish)
+            } else if self.boolValue(options["autoRequestPermission"]) == true {
                 self.requestPermission { granted, _ in
                     finish(granted?.boolValue ?? false)
                 }
@@ -180,13 +186,7 @@ public extension Sendrealm {
                 return
             }
 
-            DispatchQueue.main.async {
-                if let registerForRemoteNotificationsForTesting = self.registerForRemoteNotificationsForTesting {
-                    registerForRemoteNotificationsForTesting()
-                } else {
-                    UIApplication.shared.registerForRemoteNotifications()
-                }
-            }
+            self.requestAPNSToken()
 
             self.updatePermissionStatusCache()
             self.emitPermissionChanged(granted)
@@ -405,17 +405,19 @@ public extension Sendrealm {
         }
     }
 
-    @objc func refreshRegistrationToken(_ forceRefresh: Bool, completion: @escaping (NSString?) -> Void) {
-        if !applicationIntegrationDisabledForTesting {
-            DispatchQueue.main.async {
-                if let registerForRemoteNotificationsForTesting = self.registerForRemoteNotificationsForTesting {
-                    registerForRemoteNotificationsForTesting()
-                } else {
-                    UIApplication.shared.registerForRemoteNotifications()
-                }
+    private func requestAPNSToken() {
+        DispatchQueue.main.async {
+            guard !self.explicitlyOptedOut, !self.applicationIntegrationDisabledForTesting else { return }
+            if let register = self.registerForRemoteNotificationsForTesting {
+                register()
+            } else {
+                UIApplication.shared.registerForRemoteNotifications()
             }
         }
+    }
 
+    @objc func refreshRegistrationToken(_ forceRefresh: Bool, completion: @escaping (NSString?) -> Void) {
+        requestAPNSToken()
         guard let token = apnsToken else {
             completion(nil)
             return
@@ -437,8 +439,10 @@ public extension Sendrealm {
     }
 
     @objc func optIn(_ completion: @escaping (NSNumber) -> Void) {
+        explicitlyOptedOut = false
         subscribed = true
         persistState()
+        discardStaleSubscriptionOperations()
 
         if let token = apnsToken {
             registerAPNSToken(token) { [weak self] success in
@@ -448,6 +452,9 @@ public extension Sendrealm {
             return
         }
 
+        if registerForDataOnlyPush {
+            requestAPNSToken()
+        }
         updateSubscription(true) { [weak self] success in
             self?.emitSubscriptionChanged(true)
             completion(NSNumber(value: success))
@@ -455,8 +462,10 @@ public extension Sendrealm {
     }
 
     @objc func optOut(_ completion: @escaping (NSNumber) -> Void) {
+        explicitlyOptedOut = true
         subscribed = false
         persistState()
+        discardStaleSubscriptionOperations()
         updateSubscription(false) { [weak self] success in
             self?.emitSubscriptionChanged(false)
             completion(NSNumber(value: success))

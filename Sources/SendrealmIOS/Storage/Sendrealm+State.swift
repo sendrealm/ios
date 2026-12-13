@@ -15,6 +15,10 @@ extension Sendrealm {
         lastPermissionStatus = defaults.string(forKey: prefsKey("permission_status")) ?? "not_determined"
         lastRegistrationFingerprint = defaults.string(forKey: prefsKey("registration_fingerprint"))
         subscribed = defaults.bool(forKey: prefsKey("subscribed"))
+        // Before 0.2.0 opt-out left a cached token and a false subscription.
+        explicitlyOptedOut = defaults.object(forKey: prefsKey("explicitly_opted_out")) as? Bool
+            ?? (!subscribed && apnsToken != nil)
+        registerForDataOnlyPush = defaults.bool(forKey: prefsKey("register_for_data_only_push"))
         suppressForegroundNotifications = defaults.bool(forKey: prefsKey("suppress_foreground_notifications"))
         foregroundBanner = foregroundBoolDefault("foreground_banner", defaultValue: true)
         foregroundList = foregroundBoolDefault("foreground_list", defaultValue: true)
@@ -41,6 +45,8 @@ extension Sendrealm {
         setDefaultString(lastPermissionStatus, key: "permission_status")
         setDefaultString(lastRegistrationFingerprint, key: "registration_fingerprint")
         UserDefaults.standard.set(subscribed, forKey: prefsKey("subscribed"))
+        UserDefaults.standard.set(explicitlyOptedOut, forKey: prefsKey("explicitly_opted_out"))
+        UserDefaults.standard.set(registerForDataOnlyPush, forKey: prefsKey("register_for_data_only_push"))
         UserDefaults.standard.set(suppressForegroundNotifications, forKey: prefsKey("suppress_foreground_notifications"))
         UserDefaults.standard.set(foregroundBanner, forKey: prefsKey("foreground_banner"))
         UserDefaults.standard.set(foregroundList, forKey: prefsKey("foreground_list"))

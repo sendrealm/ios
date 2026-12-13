@@ -1,3 +1,4 @@
+import UIKit
 import UserNotifications
 import XCTest
 @testable import SendrealmIOS
@@ -55,7 +56,7 @@ final class SendrealmIOSTests: XCTestCase {
         XCTAssertEqual(payload["device_id"] as? String, "device_123")
         XCTAssertEqual(payload["registration_id"] as? String, "abc123")
         XCTAssertEqual(payload["apns_environment"] as? String, "sandbox")
-        XCTAssertEqual(payload["sdk_version"] as? String, "0.1.2")
+        XCTAssertEqual(payload["sdk_version"] as? String, "0.2.0")
     }
 
     func testSanitizeJSONOmitsNilDictionaryValuesButKeepsExplicitNulls() {
@@ -421,7 +422,7 @@ final class SendrealmIOSTests: XCTestCase {
         XCTAssertEqual(body["user_external_id"] as? String, "user_123")
         XCTAssertEqual(body["user_email"] as? String, "person@example.com")
         XCTAssertEqual(body["platform"] as? String, "ios")
-        XCTAssertEqual(body["sdk_version"] as? String, "0.1.2")
+        XCTAssertEqual(body["sdk_version"] as? String, "0.2.0")
         XCTAssertEqual(sdk.testingStateSnapshot()["subscribed"] as? Bool, true)
         XCTAssertEqual((sdk.lastRegisterResult?["success"] as? Bool), true)
         XCTAssertNotNil(sdk.testingRegistrationFingerprint())
@@ -1448,6 +1449,201 @@ final class SendrealmIOSTests: XCTestCase {
             invalidBodyExpectation.fulfill()
         }
         wait(for: [invalidBodyExpectation], timeout: 2)
+    }
+
+    func testDataOnlyRegistrationSkipsAlertAuthorizationEvenWhenDenied() {
+        let sdk = Sendrealm.shared
+        sdk.notificationCenterIntegrationDisabledForTesting = true
+        sdk.notificationAuthorizationStatusForTesting = { $0(.denied) }
+        sdk.requestNotificationAuthorizationForTesting = { _, _ in
+            XCTFail("Silent registration must never request alert authorization")
+        }
+        let initialized = expectation(description: "initialized")
+        let registration = expectation(description: "registered for remote notifications")
+        sdk.registerForRemoteNotificationsForTesting = {
+            registration.fulfill()
+            Sendrealm.didRegisterForRemoteNotifications(withDeviceToken: Data([0x1a, 0xff]))
+        }
+        MockURLProtocol.requestHandler = { request in
+            let body = try request.testingJSONBody()
+            if request.url?.path == "/v1/register" {
+                XCTAssertEqual(body["permission_status"] as? String, "denied")
+                XCTAssertEqual(body["registration_id"] as? String, "1aff")
+                XCTAssertEqual(body["subscribed"] as? Bool, true)
+            }
+            return try MockURLProtocol.jsonResponse(
+                for: request, statusCode: 200, body: ["data": ["device_id": "device_silent"]]
+            )
+        }
+        sdk.initialize([
+            "appId": "app_silent",
+            "baseUrl": "https://push.example.com",
+            "autoRequestPermission": true,
+            "registerForDataOnlyPush": true
+        ]) { result, error in
+            XCTAssertNil(error)
+            XCTAssertEqual(result?["permissionGranted"] as? Bool, false)
+            initialized.fulfill()
+        }
+        wait(for: [initialized, registration], timeout: 2)
+        waitUntil("APNs token registered") { sdk.lastRegisterResult?["success"] as? Bool == true }
+        XCTAssertTrue(sdk.subscribed)
+    }
+
+    func testDataOnlyOptOutSurvivesRetriesRestartAndTokenRotationUntilOptIn() {
+        let sdk = Sendrealm.shared
+        sdk.registerForDataOnlyPush = true
+        sdk.testingSetState(
+            appId: "app_silent", baseUrl: "https://push.example.com", deviceId: "device_silent",
+            externalUserId: nil, userEmail: nil, apnsToken: "old-token", apnsEnvironment: "sandbox",
+            subscribed: true, initialized: true
+        )
+        sdk.enqueueOperation(name: "register", path: "/v1/register", payload: ["registration_id": "old-token"])
+        sdk.enqueueOperation(name: "opt_in", path: "/v1/subscription", payload: ["subscribed": true])
+        MockURLProtocol.requestHandler = { request in
+            XCTAssertEqual(request.url?.path, "/v1/subscription")
+            return try MockURLProtocol.jsonResponse(for: request, statusCode: 503, body: [:])
+        }
+        let optedOut = expectation(description: "offline opt-out")
+        sdk.optOut { success in
+            XCTAssertFalse(success.boolValue)
+            optedOut.fulfill()
+        }
+        wait(for: [optedOut], timeout: 2)
+        XCTAssertEqual(sdk.queuedOperations().compactMap { $0["name"] as? String }, ["opt_out"])
+        sdk.testingClearMemoryState()
+        sdk.testingReloadState()
+        XCTAssertTrue(sdk.explicitlyOptedOut)
+        XCTAssertTrue(sdk.registerForDataOnlyPush)
+        sdk.handleAPNSToken("new-token")
+        sdk.registerAPNSToken("new-token") { success in XCTAssertFalse(success) }
+        XCTAssertFalse(sdk.subscribed)
+        sdk.enqueueOperation(name: "register", path: "/v1/register", payload: ["registration_id": "old-token"])
+        XCTAssertEqual(sdk.queuedOperations().compactMap { $0["name"] as? String }, ["opt_out"])
+
+        MockURLProtocol.requestHandler = { request in
+            let body = try request.testingJSONBody()
+            XCTAssertEqual(request.url?.path, "/v1/register")
+            XCTAssertEqual(body["registration_id"] as? String, "new-token")
+            XCTAssertEqual(body["subscribed"] as? Bool, true)
+            return try MockURLProtocol.jsonResponse(for: request, statusCode: 200, body: [:])
+        }
+        let optedIn = expectation(description: "explicit opt-in")
+        sdk.optIn { success in
+            XCTAssertTrue(success.boolValue)
+            optedIn.fulfill()
+        }
+        wait(for: [optedIn], timeout: 2)
+        XCTAssertTrue(sdk.queuedOperations().isEmpty)
+        XCTAssertTrue(sdk.subscribed)
+    }
+
+    private func dataOnlyPush(_ id: String = UUID().uuidString) -> NSDictionary {
+        [
+            "aps": ["content-available": 1],
+            "sendrealm_v1": [
+                "metadata": ["notification_id": id, "data_only": true],
+                "data": ["kind": "inbox_changed", "nested": ["ids": [1, 2], "enabled": true]]
+            ]
+        ]
+    }
+
+    func testDataOnlyForegroundNeverPresentsOrOpensAndDeduplicatesForwarding() throws {
+        let sdk = Sendrealm.shared
+        let delegate = CapturingSendrealmDelegate()
+        sdk.delegate = delegate
+        sdk.testingSetState(
+            appId: "app_silent", baseUrl: "https://push.example.com", deviceId: "device_silent",
+            externalUserId: nil, userEmail: nil, apnsToken: "token", apnsEnvironment: "sandbox",
+            subscribed: true, initialized: true
+        )
+        MockURLProtocol.requestHandler = { request in
+            try MockURLProtocol.jsonResponse(for: request, statusCode: 503, body: [:])
+        }
+        let id = UUID().uuidString
+        let userInfo = dataOnlyPush(id)
+        var events: [SendrealmSilentNotificationEvent] = []
+        let subscription = sdk.addSilentNotificationListener { events.append($0) }
+        defer { subscription.remove() }
+        var presentations: [UNNotificationPresentationOptions] = []
+        sdk.handleForegroundNotificationUserInfo(userInfo, isForeground: true) {
+            presentations.append($0)
+        }
+        var results: [UIBackgroundFetchResult] = []
+        Sendrealm.didReceiveRemoteNotification(userInfo, fetchCompletionHandler: { results.append($0) })
+        sdk.handleNotificationResponseUserInfo(
+            userInfo, isForeground: true, actionIdentifier: UNNotificationDefaultActionIdentifier
+        ) {}
+
+        XCTAssertEqual(presentations, [[]])
+        XCTAssertEqual(results, [.noData])
+        XCTAssertNil(sdk.initialNotification)
+        XCTAssertNil(sdk.lastOpenPayload)
+        XCTAssertEqual(events.count, 1)
+        let event = try XCTUnwrap(events.first)
+        XCTAssertEqual(event.notificationId, id)
+        XCTAssertTrue(event.isForeground)
+        XCTAssertEqual(event.payload.data["kind"] as? String, "inbox_changed")
+        let nested = try XCTUnwrap(event.payload.data["nested"] as? [String: Any])
+        XCTAssertEqual(nested["ids"] as? [Int], [1, 2])
+        XCTAssertEqual(nested["enabled"] as? Bool, true)
+        XCTAssertEqual(delegate.events.map { $0.name }, [Sendrealm.eventSilentNotification])
+        let body = try XCTUnwrap(delegate.events.first?.body)
+        XCTAssertEqual(body["dataOnly"] as? Bool, true)
+        XCTAssertNil((body["payload"] as? NSDictionary)?["notification"])
+        waitUntil("one offline receipt") { !sdk.queuedOperations().isEmpty }
+        XCTAssertEqual(sdk.queuedOperations().compactMap { $0["name"] as? String }, ["track_delivery"])
+    }
+
+    func testSilentListenerRemovalAndOptOut() {
+        let sdk = Sendrealm.shared
+        var received = 0
+        let subscription = sdk.addSilentNotificationListener { _ in received += 1 }
+        var results: [UIBackgroundFetchResult] = []
+        Sendrealm.didReceiveRemoteNotification(dataOnlyPush(), fetchCompletionHandler: { results.append($0) })
+        XCTAssertEqual(received, 1)
+        sdk.explicitlyOptedOut = true
+        Sendrealm.didReceiveRemoteNotification(dataOnlyPush(), fetchCompletionHandler: { results.append($0) })
+        XCTAssertEqual(results, [.newData, .noData])
+        XCTAssertEqual(received, 1)
+        subscription.remove()
+        subscription.remove()
+        sdk.explicitlyOptedOut = false
+        Sendrealm.didReceiveRemoteNotification(dataOnlyPush())
+        XCTAssertEqual(received, 1)
+    }
+
+    func testDataOnlyBackgroundFetchCompletesOnceAndIgnoresLateResults() throws {
+        let sdk = Sendrealm.shared
+        let dispatcher = sdk.silentNotifications
+        let background = sdk.notificationMap(from: dataOnlyPush(), isForeground: false)
+        var finish: ((UIBackgroundFetchResult) -> Void)?
+        var results: [UIBackgroundFetchResult] = []
+        var delegateCalls = 0
+        Sendrealm.setDataOnlyPushBackgroundHandler { event, complete in
+            XCTAssertEqual(event["isForeground"] as? Bool, false)
+            finish = complete
+        }
+        dispatcher.dispatch(background, emitDelegateEvent: { delegateCalls += 1 }) { results.append($0) }
+        XCTAssertTrue(results.isEmpty)
+        let complete = try XCTUnwrap(finish)
+        complete(.newData)
+        complete(.failed)
+        XCTAssertEqual(results, [.newData])
+        XCTAssertEqual(delegateCalls, 0)
+
+        dispatcher.backgroundTimeout = 0.01
+        finish = nil
+        dispatcher.dispatch(background, emitDelegateEvent: { delegateCalls += 1 }) { results.append($0) }
+        waitUntil("background handler timeout") { results.count == 2 }
+        finish?(.newData)
+        XCTAssertEqual(results, [.newData, .failed])
+        XCTAssertEqual(delegateCalls, 0)
+
+        let foreground = sdk.notificationMap(from: dataOnlyPush(), isForeground: true)
+        dispatcher.dispatch(foreground, emitDelegateEvent: { delegateCalls += 1 }) { results.append($0) }
+        XCTAssertEqual(results, [.newData, .failed, .newData])
+        XCTAssertEqual(delegateCalls, 1)
     }
 
     func testNotificationPayloadVariantsSilentEventsAndRecentOpenStorage() throws {
@@ -2665,6 +2861,8 @@ private extension InputStream {
 private extension Sendrealm {
     func testingResetState() {
         delegate = nil
+        Sendrealm.setDataOnlyPushBackgroundHandler(nil)
+        silentNotifications.backgroundTimeout = 25
         [
             "app_id",
             "base_url",
@@ -2675,6 +2873,8 @@ private extension Sendrealm {
             "environment",
             "apns_environment",
             "subscribed",
+            "explicitly_opted_out",
+            "register_for_data_only_push",
             "pending_events",
             "pending_tags",
             "pending_operations",
@@ -2698,6 +2898,8 @@ private extension Sendrealm {
 
         initialized = false
         subscribed = false
+        explicitlyOptedOut = false
+        registerForDataOnlyPush = false
         suppressForegroundNotifications = false
         foregroundBanner = true
         foregroundList = true
@@ -2791,6 +2993,8 @@ private extension Sendrealm {
     func testingClearMemoryState() {
         initialized = false
         subscribed = false
+        explicitlyOptedOut = false
+        registerForDataOnlyPush = false
         suppressForegroundNotifications = false
         foregroundBanner = true
         foregroundList = true

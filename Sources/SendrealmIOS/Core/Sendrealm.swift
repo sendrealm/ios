@@ -34,13 +34,16 @@ struct PendingLiveActivityTokenRegistration {
 
     let prefsName = "com.sendrealm.iospush"
     let defaultBaseUrl = "https://sdk-api.sendrealm.com"
-    let sdkVersion = "0.1.2"
+    let sdkVersion = "0.2.0"
     let queueLimit = 1000
 
     @objc public weak var delegate: SendrealmDelegate?
+    let silentNotifications = SilentNotificationDispatcher()
 
     var initialized = false
     var subscribed = false
+    var explicitlyOptedOut = false
+    var registerForDataOnlyPush = false
     var suppressForegroundNotifications = false
     var foregroundBanner = true
     var foregroundList = true
@@ -133,6 +136,15 @@ struct PendingLiveActivityTokenRegistration {
 
     @objc public static func didReceiveRemoteNotification(_ userInfo: NSDictionary) {
         shared.handleNotificationUserInfo(userInfo, opened: false)
+    }
+
+    /// Forward the app delegate's fetch completion when a background handler may run asynchronously.
+    @objc(didReceiveRemoteNotification:fetchCompletionHandler:)
+    public static func didReceiveRemoteNotification(
+        _ userInfo: NSDictionary,
+        fetchCompletionHandler: @escaping (UIBackgroundFetchResult) -> Void
+    ) {
+        shared.handleNotificationUserInfo(userInfo, opened: false, fetchCompletionHandler: fetchCompletionHandler)
     }
 
     @objc(didReceive:)

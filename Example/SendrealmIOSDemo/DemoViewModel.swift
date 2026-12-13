@@ -101,7 +101,8 @@ final class DemoViewModel: NSObject, ObservableObject, @preconcurrency Sendrealm
             "externalUserId": externalUserId.trimmingCharacters(in: .whitespacesAndNewlines),
             "userEmail": userEmail.trimmingCharacters(in: .whitespacesAndNewlines),
             "suppressForegroundNotifications": suppressForegroundNotifications,
-            "autoRequestPermission": false
+            "autoRequestPermission": false,
+            "registerForDataOnlyPush": true
         ]
 
         isInitializing = true
@@ -276,6 +277,8 @@ final class DemoViewModel: NSObject, ObservableObject, @preconcurrency Sendrealm
     }
 
     func sendrealm(_ sdk: Sendrealm, didReceiveEvent name: String, body: NSDictionary) {
+        // The app delegate handles silent updates without displaying or logging the data.
+        guard name != Sendrealm.eventSilentNotification else { return }
         let summary = "\(name): \(Self.describe(body))"
 
         Task { @MainActor in
