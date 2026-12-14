@@ -1,0 +1,35 @@
+name: iOS SDK tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Swift package tests on an available iPhone
+        run: |
+          device=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          print(next(d["udid"] for runtime, group in devices.items()
+                     if ".iOS-" in runtime for d in group if d["name"].startswith("iPhone")))')
+          xcodebuild test -scheme SendrealmIOS -destination "platform=iOS Simulator,id=$device" \
+            -parallel-testing-enabled NO -enableCodeCoverage YES \
+            -derivedDataPath "$RUNNER_TEMP/build" -resultBundlePath "$RUNNER_TEMP/tests.xcresult"
+      - name: Report library lines from the linked test binary
+        run: |
+          build="$RUNNER_TEMP/build/Build"
+          xcrun llvm-cov report "$build/Products/Debug-iphonesimulator/SendrealmIOSTests.xctest/SendrealmIOSTests" \
+            -instr-profile="$(find "$build/ProfileData" -name Coverage.profdata -print -quit)" \
+            "$PWD/Sources/SendrealmIOS"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ios-results
+          path: ${{ runner.temp }}/tests.xcresult
